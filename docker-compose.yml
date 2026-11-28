@@ -1,0 +1,35 @@
+# Sobe API (YOLO) + n8n:   docker compose up --build
+# API:  http://localhost:8000/docs     n8n: http://localhost:5678
+# Para usar o modelo treinado pelo grupo:  MODELO_PATH=models/best.pt docker compose up
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      MODELO_PATH: ${MODELO_PATH:-yolov8n.pt}
+      CONFIANCA_MINIMA: ${CONFIANCA_MINIMA:-0.4}
+    volumes:
+      - ./models:/app/models:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  n8n:
+    image: n8nio/n8n
+    ports:
+      - "5678:5678"
+    environment:
+      GENERIC_TIMEZONE: America/Recife
+      TZ: America/Recife
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  n8n_data:

@@ -1,0 +1,7 @@
+dataset_split/
+ml/resultados/**/treino/
+ml/resultados/**/_val/
+ml/resultados/robustez/*/
+__pycache__/
+.pytest_cache/
+*.pyc
