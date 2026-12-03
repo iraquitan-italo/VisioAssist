@@ -1,15 +1,16 @@
-
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#000000">
     <title>Assistente de Visão - Acessibilidade</title>
 
     <style>
         body {
             margin: 0;
             height: 100vh;
+            height: 100dvh; /* celular: ignora a barra de endereço do navegador */
             display: flex;
             justify-content: center;
             align-items: center;
@@ -27,11 +28,43 @@
             text-align: center;
             padding: 20px;
             font-family: Arial, sans-serif;
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
         }
 
         #btnCapturar:disabled {
             background-color: #333;
             cursor: wait;
+        }
+
+        /* Detalhe técnico do último erro de câmera (para descobrir a causa no celular) */
+        #diagnostico {
+            display: none;
+            position: fixed;
+            left: 0;
+            right: 0;
+            top: 0;
+            z-index: 10;
+            padding: 10px 14px;
+            background: #222;
+            color: #ddd;
+            font: 14px Arial, sans-serif;
+            word-break: break-word;
+        }
+
+        /* Aviso mostrado só quando a página NÃO está em HTTPS (a câmera seria bloqueada) */
+        #avisoHttps {
+            display: none;
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            z-index: 10;
+            padding: 10px 14px;
+            background: #b00020;
+            color: #fff;
+            font: 16px Arial, sans-serif;
+            text-align: center;
         }
     </style>
 </head>
@@ -42,7 +75,13 @@
         Toque para Analisar o Ambiente
     </button>
 
-    <video id="video" autoplay playsinline style="display:none;"></video>
+    <div id="avisoHttps" role="alert">
+        Esta página não está em HTTPS: o navegador vai bloquear a câmera. Abra o endereço seguro (https://).
+    </div>
+
+    <div id="diagnostico"></div>
+
+    <video id="video" autoplay muted playsinline style="display:none;"></video>
     <canvas id="canvas" style="display:none;"></canvas>
 
     <script>
@@ -50,6 +89,13 @@
         const webhookUrl = 'https://italok1001.app.n8n.cloud/webhook/929d0dd3-6cde-426b-99ca-cace74054846';
 
         const botao = document.getElementById('btnCapturar');
+        const TEXTO_BOTAO = 'Toque para Analisar o Ambiente';
+
+        // A câmera do navegador só funciona em "contexto seguro" (HTTPS ou localhost).
+        // Abrindo o arquivo direto no celular (file://) ou por http://IP, ela é bloqueada.
+        if (!window.isSecureContext) {
+            document.getElementById('avisoHttps').style.display = 'block';
+        }
 
         // Função de leitura por voz
         function falar(texto) {
@@ -95,25 +141,138 @@
             return "A imagem foi processada, mas não encontrei uma descrição.";
         }
 
-        // Captura e envia a imagem
-        botao.addEventListener('click', async () => {
+        // ---------- Câmera ----------
+
+        class ErroCamera extends Error {
+            constructor(tipo) {
+                super(tipo);
+                this.tipo = tipo;
+            }
+        }
+
+        // Mensagens faladas para cada causa de falha da câmera
+        const MENSAGENS_CAMERA = {
+            insegura: "A câmera só funciona em página segura. Abra o endereço com HTTPS.",
+            negada: "Permissão da câmera negada. Libere o acesso à câmera nas configurações do navegador.",
+            bloqueioSistema: "O sistema do celular bloqueou a câmera para este navegador. Abra as configurações do celular, em Aplicativos, escolha o navegador, Permissões, e permita a câmera.",
+            navegadorInterno: "Esta página está aberta dentro de outro aplicativo, que bloqueia a câmera. Abra o endereço no Chrome ou no Safari.",
+            bloqueadaNoSite: "A câmera está bloqueada para este site. Toque no ícone ao lado do endereço, abra as permissões do site, permita a câmera e recarregue a página.",
+            pedidoIgnorado: "O navegador perguntou e a permissão não foi concedida. Toque no botão de novo e escolha Permitir.",
+            semCamera: "Nenhuma câmera encontrada neste aparelho.",
+            emUso: "A câmera está sendo usada por outro aplicativo.",
+            semImagem: "Não foi possível capturar a imagem.",
+            generico: "Erro ao acessar a câmera."
+        };
+
+        function classificarErroCamera(erro) {
+            if (erro instanceof ErroCamera) return erro.tipo;
+
+            switch (erro && erro.name) {
+                case 'NotAllowedError':
+                case 'SecurityError':
+                    return 'negada';
+                case 'NotFoundError':
+                case 'DevicesNotFoundError':
+                    return 'semCamera';
+                case 'NotReadableError':
+                case 'TrackStartError':
+                    return 'emUso';
+                default:
+                    return 'generico';
+            }
+        }
+
+        // Estado da permissão de câmera deste site ('granted', 'denied', 'prompt') ou null se o navegador não informa
+        async function estadoPermissaoCamera() {
+            try {
+                if (!navigator.permissions || !navigator.permissions.query) return null;
+                const status = await navigator.permissions.query({ name: 'camera' });
+                return status.state;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        // Navegadores embutidos em outros apps (Instagram, Facebook, WebView do Android...) costumam bloquear a câmera
+        function ehNavegadorInterno() {
+            return /; wv\)|FBAN|FBAV|Instagram|Snapchat|Line\//i.test(navigator.userAgent || '');
+        }
+
+        // Devolve a mensagem falada e o detalhe técnico mostrado na tela
+        async function explicarErroCamera(erro) {
+            const tipo = classificarErroCamera(erro);
+            const permissao = await estadoPermissaoCamera();
+            let mensagem = MENSAGENS_CAMERA[tipo];
+
+            if (tipo === 'negada') {
+                if (/system/i.test((erro && erro.message) || '')) mensagem = MENSAGENS_CAMERA.bloqueioSistema;
+                else if (ehNavegadorInterno()) mensagem = MENSAGENS_CAMERA.navegadorInterno;
+                else if (permissao === 'denied') mensagem = MENSAGENS_CAMERA.bloqueadaNoSite;
+                else if (permissao === 'prompt') mensagem = MENSAGENS_CAMERA.pedidoIgnorado;
+            }
+
+            const detalhe = (erro && erro.name) + ': ' + (erro && erro.message)
+                + ' | HTTPS: ' + (window.isSecureContext ? 'sim' : 'não')
+                + ' | permissão do site: ' + (permissao || 'indisponível')
+                + ' | ' + location.protocol + '//' + location.host;
+
+            return { mensagem, detalhe };
+        }
+
+        function mostrarDiagnostico(texto) {
+            const caixa = document.getElementById('diagnostico');
+            caixa.textContent = texto;
+            caixa.style.display = 'block';
+        }
+
+        const esperar = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        async function abrirCamera() {
+            // Em página não segura, navigator.mediaDevices nem existe
+            if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                throw new ErroCamera('insegura');
+            }
+
+            // Câmera traseira, resolução moderada (envio mais leve; a API aceita até 5 MB)
+            const preferida = {
+                video: {
+                    facingMode: { ideal: 'environment' },
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 }
+                },
+                audio: false
+            };
 
             try {
-                botao.disabled = true;
-                botao.textContent = "Analisando ambiente...";
+                return await navigator.mediaDevices.getUserMedia(preferida);
+            } catch (erro) {
+                // Se as preferências não puderem ser atendidas, tenta qualquer câmera
+                if (erro && erro.name === 'OverconstrainedError') {
+                    return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                }
+                throw erro;
+            }
+        }
 
-                falar("Capturando imagem.");
-
-                const stream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: 'environment' }
-                });
+        // Abre a câmera, tira uma foto e devolve um Blob JPEG. Sempre libera a câmera ao final.
+        async function capturarFoto() {
+            let stream = null;
+            try {
+                stream = await abrirCamera();
 
                 const video = document.getElementById('video');
+                video.muted = true;
                 video.srcObject = stream;
+                await video.play();
 
-                await new Promise(resolve => {
-                    video.onloadedmetadata = resolve;
-                });
+                // Espera chegar a primeira imagem real (no celular o início pode demorar)
+                for (let i = 0; i < 20 && !video.videoWidth; i++) {
+                    await esperar(100);
+                }
+                if (!video.videoWidth) throw new ErroCamera('semImagem');
+
+                // Pequena pausa para foco e exposição estabilizarem
+                await esperar(400);
 
                 const canvas = document.getElementById('canvas');
 
@@ -128,67 +287,81 @@
                     canvas.height
                 );
 
-                stream.getTracks().forEach(track => track.stop());
+                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+                if (!blob) throw new ErroCamera('semImagem');
 
-                canvas.toBlob(async (blob) => {
+                return blob;
 
-                    if (!blob) {
-                        falar("Não foi possível capturar a imagem.");
-                        botao.disabled = false;
-                        botao.textContent = "Toque para Analisar o Ambiente";
-                        return;
-                    }
+            } finally {
+                if (stream) stream.getTracks().forEach(track => track.stop());
+            }
+        }
 
-                    const formData = new FormData();
+        // ---------- Envio ----------
 
-                    formData.append('data', blob, 'foto.jpg');
+        async function enviarFoto(blob) {
+            const formData = new FormData();
 
-                    try {
+            formData.append('data', blob, 'foto.jpg');
 
-                        const response = await fetch(webhookUrl, {
-                            method: 'POST',
-                            body: formData
-                        });
+            const response = await fetch(webhookUrl, {
+                method: 'POST',
+                body: formData
+            });
 
-                        if (!response.ok) {
-                            throw new Error("Erro HTTP: " + response.status);
-                        }
+            if (!response.ok) {
+                throw new Error("Erro HTTP: " + response.status);
+            }
 
-                        // Recebe a resposta como JSON
-                        const resposta = await response.json();
+            // Recebe a resposta como JSON
+            const resposta = await response.json();
 
-                        console.log("Resposta completa:", resposta);
+            console.log("Resposta completa:", resposta);
 
-                        // Extrai apenas o campo descricao
-                        const textoResposta = extrairDescricao(resposta);
+            // Extrai apenas o campo descricao
+            const textoResposta = extrairDescricao(resposta);
 
-                        console.log("Texto para voz:", textoResposta);
+            console.log("Texto para voz:", textoResposta);
 
-                        // Fala somente a descrição
-                        falar(textoResposta);
+            return textoResposta;
+        }
 
-                    } catch (err) {
+        // ---------- Clique ----------
 
-                        console.error("Erro no processamento:", err);
-                        falar("Erro ao processar a imagem. Tente novamente.");
+        botao.addEventListener('click', async () => {
 
-                    } finally {
+            botao.disabled = true;
+            botao.textContent = "Analisando ambiente...";
 
-                        botao.disabled = false;
-                        botao.textContent = "Toque para Analisar o Ambiente";
+            falar("Capturando imagem.");
+            document.getElementById('diagnostico').style.display = 'none';
 
-                    }
+            try {
 
-                }, 'image/jpeg');
+                let blob;
 
-            } catch (error) {
+                try {
+                    blob = await capturarFoto();
+                } catch (erro) {
+                    console.error("Erro na câmera:", erro);
+                    const { mensagem, detalhe } = await explicarErroCamera(erro);
+                    mostrarDiagnostico(detalhe);
+                    falar(mensagem);
+                    return;
+                }
 
-                console.error("Erro na câmera:", error);
+                try {
+                    // Fala somente a descrição
+                    falar(await enviarFoto(blob));
+                } catch (erro) {
+                    console.error("Erro no processamento:", erro);
+                    falar("Erro ao processar a imagem. Tente novamente.");
+                }
 
-                falar("Erro ao acessar a câmera.");
+            } finally {
 
                 botao.disabled = false;
-                botao.textContent = "Toque para Analisar o Ambiente";
+                botao.textContent = TEXTO_BOTAO;
 
             }
 
